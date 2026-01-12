@@ -5,21 +5,53 @@ from openai import OpenAI
 
 class FinancialSituationMemory:
     def __init__(self, name, config):
+        import os
+
+        self.use_zhipu = False
+
         if config["backend_url"] == "http://localhost:11434/v1":
             self.embedding = "nomic-embed-text"
+            self.client = OpenAI(base_url=config["backend_url"])
+        elif config.get("llm_provider", "").lower() == "deepseek":
+            # Deepseek doesn't support embeddings API, use ZhipuAI
+            self.use_zhipu = True
+            self.embedding = "embedding-3"
+            api_key = os.getenv("ZAI_API_KEY")
+            if not api_key:
+                raise ValueError("ZAI_API_KEY is required for embeddings when using Deepseek LLM provider")
+            try:
+                from zai import ZhipuAiClient
+                self.zhipu_client = ZhipuAiClient(api_key=api_key)
+            except ImportError:
+                raise ImportError("zai-sdk package is required. Install it with: uv pip install zai-sdk")
         else:
             self.embedding = "text-embedding-3-small"
-        self.client = OpenAI(base_url=config["backend_url"])
+            self.client = OpenAI(base_url=config["backend_url"])
         self.chroma_client = chromadb.Client(Settings(allow_reset=True))
         self.situation_collection = self.chroma_client.create_collection(name=name)
 
     def get_embedding(self, text):
-        """Get OpenAI embedding for a text"""
-        
-        response = self.client.embeddings.create(
-            model=self.embedding, input=text
-        )
-        return response.data[0].embedding
+        """Get embedding for a text"""
+        if self.use_zhipu:
+            # Use ZhipuAI embeddings
+            # Truncate text to avoid "Request Entity Too Large" error
+            # ZhipuAI has a limit on input length (typically around 8k tokens or ~30k chars)
+            max_length = 30000  # Safe limit for ZhipuAI embeddings
+            if len(text) > max_length:
+                text = text[:max_length]
+                print(f"Warning: Text truncated to {max_length} characters for embeddings")
+
+            response = self.zhipu_client.embeddings.create(
+                model=self.embedding,
+                input=[text]
+            )
+            return response.data[0].embedding
+        else:
+            # Use OpenAI embeddings
+            response = self.client.embeddings.create(
+                model=self.embedding, input=text
+            )
+            return response.data[0].embedding
 
     def add_situations(self, situations_and_advice):
         """Add financial situations and their corresponding advice. Parameter is a list of tuples (situation, rec)"""
