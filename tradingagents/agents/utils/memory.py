@@ -4,10 +4,17 @@ from openai import OpenAI
 
 
 class FinancialSituationMemory:
+    # Class constants for API limits
+    MAX_TEXT_LENGTH = 8000  # Per-text character limit (reduced for ZhipuAI)
+    MAX_BATCH_SIZE = 5  # Max texts per batch request (conservative limit)
+    MAX_TOTAL_TOKENS = 8000  # Conservative token limit per batch
+
     def __init__(self, name, config):
         import os
 
         self.use_zhipu = False
+        self.max_batch_size = config.get("embedding_batch_size", self.MAX_BATCH_SIZE)
+        self.max_text_length = config.get("embedding_max_length", self.MAX_TEXT_LENGTH)
 
         if config["backend_url"] == "http://localhost:11434/v1":
             self.embedding = "nomic-embed-text"
@@ -30,44 +37,213 @@ class FinancialSituationMemory:
         self.chroma_client = chromadb.Client(Settings(allow_reset=True))
         self.situation_collection = self.chroma_client.create_collection(name=name)
 
-    def get_embedding(self, text):
-        """Get embedding for a text"""
-        if self.use_zhipu:
-            # Use ZhipuAI embeddings
-            # Truncate text to avoid "Request Entity Too Large" error
-            # ZhipuAI has a limit on input length (typically around 8k tokens or ~30k chars)
-            max_length = 30000  # Safe limit for ZhipuAI embeddings
-            if len(text) > max_length:
-                text = text[:max_length]
-                print(f"Warning: Text truncated to {max_length} characters for embeddings")
+    def _chunk_texts_for_batch(self, texts):
+        """
+        Split texts into chunks that respect API limits.
 
-            response = self.zhipu_client.embeddings.create(
-                model=self.embedding,
-                input=[text]
-            )
-            return response.data[0].embedding
+        Strategy:
+        1. Limit number of texts per batch (MAX_BATCH_SIZE)
+        2. Limit total characters per batch (for ZhipuAI request size)
+        3. Truncate individual texts to MAX_TEXT_LENGTH
+
+        Returns:
+            List of text chunks (each chunk is a list of texts)
+        """
+        chunks = []
+        current_chunk = []
+        current_chunk_chars = 0
+        MAX_BATCH_CHARS = 15000  # Conservative limit for total batch size
+
+        for text in texts:
+            # Truncate individual text if needed
+            truncated = False
+            if len(text) > self.max_text_length:
+                text = text[:self.max_text_length]
+                truncated = True
+
+            text_len = len(text)
+
+            # Start new chunk if adding this text would exceed limits
+            if (len(current_chunk) >= self.max_batch_size or
+                (current_chunk_chars + text_len > MAX_BATCH_CHARS and len(current_chunk) > 0)):
+                chunks.append(current_chunk)
+                current_chunk = []
+                current_chunk_chars = 0
+
+            current_chunk.append(text)
+            current_chunk_chars += text_len
+
+            if truncated:
+                print(f"Warning: Text truncated to {self.max_text_length} characters for embeddings")
+
+        # Add remaining texts
+        if current_chunk:
+            chunks.append(current_chunk)
+
+        return chunks
+
+    def _get_zhipu_embedding_single(self, text):
+        """Fallback for single text embedding (current logic)"""
+        if len(text) > self.max_text_length:
+            text = text[:self.max_text_length]
+            print(f"Warning: Text truncated to {self.max_text_length} characters for embeddings")
+
+        response = self.zhipu_client.embeddings.create(
+            model=self.embedding,
+            input=[text]
+        )
+        return response.data[0].embedding
+
+    def _get_zhipu_embeddings_batch(self, texts):
+        """
+        Get embeddings from ZhipuAI API using batch processing.
+
+        Args:
+            texts: List of text strings to embed
+
+        Returns:
+            List of embedding vectors
+
+        Raises:
+            ValueError: If all embedding attempts fail
+        """
+        all_embeddings = []
+        text_chunks = self._chunk_texts_for_batch(texts)
+
+        for chunk in text_chunks:
+            try:
+                response = self.zhipu_client.embeddings.create(
+                    model=self.embedding,
+                    input=chunk  # Batch input
+                )
+                # Extract embeddings from response
+                embeddings = [item.embedding for item in response.data]
+                all_embeddings.extend(embeddings)
+
+            except Exception as e:
+                print(f"Error in ZhipuAI embeddings batch: {e}, trying individual calls")
+                # Fallback to individual calls
+                for text in chunk:
+                    try:
+                        emb = self._get_zhipu_embedding_single(text)
+                        all_embeddings.append(emb)
+                    except Exception as e2:
+                        print(f"Error getting single embedding: {e2}")
+                        raise ValueError(f"Failed to generate embedding for text: {e2}")
+
+        return all_embeddings
+
+    def _get_openai_embedding_single(self, text):
+        """Fallback for single text embedding with OpenAI"""
+        if len(text) > self.max_text_length:
+            text = text[:self.max_text_length]
+            print(f"Warning: Text truncated to {self.max_text_length} characters for embeddings")
+
+        response = self.client.embeddings.create(
+            model=self.embedding,
+            input=text
+        )
+        return response.data[0].embedding
+
+    def _get_openai_embeddings_batch(self, texts):
+        """
+        Get embeddings from OpenAI API using batch processing.
+
+        Args:
+            texts: List of text strings to embed
+
+        Returns:
+            List of embedding vectors
+
+        Raises:
+            ValueError: If all embedding attempts fail
+        """
+        all_embeddings = []
+        text_chunks = self._chunk_texts_for_batch(texts)
+
+        for chunk in text_chunks:
+            try:
+                response = self.client.embeddings.create(
+                    model=self.embedding,
+                    input=chunk  # OpenAI supports list input
+                )
+                # Extract embeddings from response
+                embeddings = [item.embedding for item in response.data]
+                all_embeddings.extend(embeddings)
+
+            except Exception as e:
+                print(f"Error in OpenAI embeddings batch: {e}, trying individual calls")
+                # Fallback to individual calls
+                for text in chunk:
+                    try:
+                        emb = self._get_openai_embedding_single(text)
+                        all_embeddings.append(emb)
+                    except Exception as e2:
+                        print(f"Error getting single embedding: {e2}")
+                        raise ValueError(f"Failed to generate embedding for text: {e2}")
+
+        return all_embeddings
+
+    def _get_embeddings_batch(self, texts):
+        """
+        Internal method to get embeddings for multiple texts in a single API call.
+
+        Args:
+            texts: List of text strings to embed
+
+        Returns:
+            List of embedding vectors
+        """
+        if not texts:
+            return []
+
+        if self.use_zhipu:
+            return self._get_zhipu_embeddings_batch(texts)
         else:
-            # Use OpenAI embeddings
-            response = self.client.embeddings.create(
-                model=self.embedding, input=text
-            )
-            return response.data[0].embedding
+            return self._get_openai_embeddings_batch(texts)
+
+    def get_embedding(self, text):
+        """
+        Get embedding for a single text (maintains backward compatibility).
+
+        Args:
+            text: Text string to embed
+
+        Returns:
+            Embedding vector
+
+        Raises:
+            ValueError: If embedding generation fails
+        """
+        embeddings = self._get_embeddings_batch([text])
+        if not embeddings:
+            raise ValueError("Failed to generate embedding: empty result")
+        return embeddings[0]
 
     def add_situations(self, situations_and_advice):
-        """Add financial situations and their corresponding advice. Parameter is a list of tuples (situation, rec)"""
+        """
+        Add financial situations and their corresponding advice.
+
+        Parameter is a list of tuples (situation, rec).
+        Optimized to use batch embeddings API.
+        """
+        if not situations_and_advice:
+            return
 
         situations = []
         advice = []
         ids = []
-        embeddings = []
 
         offset = self.situation_collection.count()
 
+        # Extract situations, advice, and ids
         for i, (situation, recommendation) in enumerate(situations_and_advice):
             situations.append(situation)
             advice.append(recommendation)
             ids.append(str(offset + i))
-            embeddings.append(self.get_embedding(situation))
+
+        # Batch get all embeddings in one API call (or multiple if chunking needed)
+        embeddings = self._get_embeddings_batch(situations)
 
         self.situation_collection.add(
             documents=situations,
