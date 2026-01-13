@@ -282,3 +282,33 @@ def select_llm_provider() -> tuple[str, str]:
     print(f"You selected: {display_name}\tURL: {url}")
     
     return display_name, url
+
+def select_language() -> str:
+    """Select the analysis output language."""
+    LANG_OPTIONS = [
+        ("English", "en"),
+        ("中文 (Chinese)", "zh")
+    ]
+
+    choice = questionary.select(
+        "Select the analysis output language:",
+        choices=[
+            questionary.Choice(display, value=value)
+            for display, value in LANG_OPTIONS
+        ],
+        instruction="\n- Use arrow keys to navigate\n- Press Enter to select",
+        style=questionary.Style(
+            [
+                ("selected", "fg:blue noinherit"),
+                ("highlighted", "fg:blue noinherit"),
+                ("pointer", "fg:blue noinherit"),
+            ]
+        ),
+    ).ask()
+
+    if choice is None:
+        console.print("\n[red]No language selected. Exiting...[/red]")
+        exit(1)
+
+    return choice
+
