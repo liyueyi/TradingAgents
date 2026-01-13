@@ -5,9 +5,12 @@ from openai import OpenAI
 
 class FinancialSituationMemory:
     # Class constants for API limits
-    MAX_TEXT_LENGTH = 8000  # Per-text character limit (reduced for ZhipuAI)
+    MAX_TEXT_LENGTH = 8000  # Per-text character limit for OpenAI
+    MAX_TEXT_LENGTH_ZHIPU = 2000  # Per-text character limit for ZhipuAI (stricter)
     MAX_BATCH_SIZE = 5  # Max texts per batch request (conservative limit)
+    MAX_BATCH_SIZE_ZHIPU = 3  # Max texts per batch for ZhipuAI
     MAX_TOTAL_TOKENS = 8000  # Conservative token limit per batch
+    MAX_BATCH_CHARS_ZHIPU = 5000  # Conservative limit for total batch size for ZhipuAI
 
     def __init__(self, name, config):
         import os
@@ -23,6 +26,9 @@ class FinancialSituationMemory:
             # Deepseek doesn't support embeddings API, use ZhipuAI
             self.use_zhipu = True
             self.embedding = "embedding-3"
+            # Override with ZhipuAI-specific limits
+            self.max_batch_size = self.MAX_BATCH_SIZE_ZHIPU
+            self.max_text_length = self.MAX_TEXT_LENGTH_ZHIPU
             api_key = os.getenv("ZAI_API_KEY")
             if not api_key:
                 raise ValueError("ZAI_API_KEY is required for embeddings when using Deepseek LLM provider")
@@ -52,7 +58,8 @@ class FinancialSituationMemory:
         chunks = []
         current_chunk = []
         current_chunk_chars = 0
-        MAX_BATCH_CHARS = 15000  # Conservative limit for total batch size
+        # Use ZhipuAI-specific limit when using ZhipuAI, otherwise use default
+        MAX_BATCH_CHARS = self.MAX_BATCH_CHARS_ZHIPU if self.use_zhipu else 15000
 
         for text in texts:
             # Truncate individual text if needed
